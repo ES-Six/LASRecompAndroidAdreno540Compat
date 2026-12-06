@@ -178,6 +178,30 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     if (whole < 0) whole = getenv("LARECOMP_SYNC_ALL") ? 1 : 0;
 #ifdef __ANDROID__
     kernel_blocking_begin();  // (a long wait: core 0 to the game's other threads, kernel.c)
+    // LARECOMP_SYNC_LAG=1: a wait for a fence waits for the one waited for before it instead - one frame in flight. The
+    // game waits for the frame it has just ended before starting the next (game, render thread and GPU one after the
+    // other); guest memory reaches the GPU as copies made when the commands are recorded, so it doesn't rely on the GPU
+    // being done with it. Default: Adreno 5xx (vk_is_adreno5xx).
+    static int lag = -1;
+    if (lag < 0) {
+        extern bool vk_is_adreno5xx(void);
+        const char *e = getenv("LARECOMP_SYNC_LAG");
+        lag = e ? atoi(e) != 0 : vk_is_adreno5xx();
+        if (lag) LOG("[nvn] SyncWait one frame behind\n");
+    }
+    if (lag && vk_async_on() && !flush && !whole) {
+        extern uint64_t vk_async_fence_seq(uint64_t id);
+        static uint64_t prev;  // (the fence request the last wait asked for)
+        uint64_t cur = sync_of(A(0))->lseq, w = cur > prev ? prev : cur;
+        if (cur > prev) prev = cur;
+        if (w) {
+            vk_async_wait_id(w);
+            renderer_wait_seq(vk_async_fence_seq(w));
+        }
+        kernel_blocking_end();
+        RET(0);
+        return;
+    }
     if (vk_async_on()) {  // the render thread's translation of the fence first (vulkan/async.c)
         if (flush || whole) vk_async_drain();
         else vk_async_wait_id(sync_of(A(0))->lseq);

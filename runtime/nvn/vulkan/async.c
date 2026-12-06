@@ -24,6 +24,8 @@
 #include "../../rt.h"
 
 enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE };
+#define FENCE_RING 4096
+static uint64_t fence_seqs[FENCE_RING];  // (by request id: the submission each fence request mapped to)
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
 #define QN 4096  // requests in flight (a frame has a few dozen)
@@ -90,7 +92,11 @@ static void *render_main(void *arg) {
         uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
         if (r.type == REQ_EXEC) vk_execute_now(r.a);
         else if (r.type == REQ_PRESENT) vk_present_now((NvnTexture *)r.p);
-        else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
+        else if (r.type == REQ_FENCE) {
+            uint64_t fs = renderer_fence_seq();
+            nvn_sync_set_seq(r.a, fs);
+            __atomic_store_n(&fence_seqs[r.id % FENCE_RING], fs, __ATOMIC_RELEASE);
+        }
         uint64_t elapsed = plat_now_ns() - t0;
         frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
         frame_work += elapsed;
@@ -132,6 +138,10 @@ static uint64_t push(int type, uint64_t a, void *p) {
     pthread_mutex_unlock(&q_lock);
     return id;
 }
+
+// The submission a fence request (vk_async_fence's id) got, once the render thread has run it (vk_async_wait_id):
+// nvnSyncWait one frame behind (LARECOMP_SYNC_LAG) waits for an earlier fence than the one the sync now holds
+uint64_t vk_async_fence_seq(uint64_t id) { return __atomic_load_n(&fence_seqs[id % FENCE_RING], __ATOMIC_ACQUIRE); }
 
 // Until the render thread has finished request `id` (0: nothing to wait for).
 void vk_async_wait_id(uint64_t id) {
