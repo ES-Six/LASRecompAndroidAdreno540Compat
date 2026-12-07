@@ -1493,13 +1493,18 @@ static bool dclear_defer(void) {
         if (scl_) { tx[n] = dt; kind[n] = 2; val[n] = pend.sa.clearValue; lvs[n] = lv; lys[n] = ly; n++; }
     }
     if (!n || g_dclear_n + n > 16) return false;
+    bool ran = false;
     for (int k = 0; k < n; k++) {
-        int i = dclear_find(tx[k], kind[k]);
-        if (i >= 0) dcl[i] = dcl[--g_dclear_n];  // (cleared again: the later value)
-        int j = -1;  // (another subresource of the same texture pending: run it - one entry per texture and kind)
-        if ((j = dclear_find(tx[k], kind[k])) >= 0) dcl[j] = dcl[--g_dclear_n];
+        // one entry per texture and kind: the same level and layer pending - cleared again, the later value replaces
+        // it; another level or layer of it pending - that clear runs now (it was dropped: the level kept its old contents)
+        for (int i = 0; i < g_dclear_n;) {
+            if (dcl[i].t != tx[k] || dcl[i].kind != kind[k]) { i++; continue; }
+            if (dcl[i].lv == lvs[k] && dcl[i].ly == lys[k]) dcl[i] = dcl[--g_dclear_n];
+            else { dclear_run(i, vk_cmd()); ran = true; }  // (no pass on the GPU: this one's clears were only pending)
+        }
         dcl[g_dclear_n++] = (DClear){tx[k], kind[k], val[k], lvs[k], lys[k]};
     }
+    if (ran) vk_full_barrier(vk_cmd());
     return true;
 }
 static void vk_end_pass_at(int line);
@@ -3206,6 +3211,12 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     if (!aspects) return;
     vk_end_pass();
     st.rt_dirty = true;
+#ifdef __ANDROID__
+    // (a clear deferred to either texture's next use runs first: the copy reads the source's image and writes the
+    // destination's directly, not through vk_tex - copied before it, the source's clear was missed)
+    dclear_run_tex(a->src);
+    dclear_run_tex(a->dst);
+#endif
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     gp_mark(cb, "copy texture (deferred, %s%s) %ux%u", why, aspects == d->aspect ? "" : ", stencil only", a->dst->width, a->dst->height);
@@ -3269,6 +3280,10 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         TexBackend *s = a->src->backend, *d = a->dst->backend;
         vk_end_pass();
         st.rt_dirty = true;
+#ifdef __ANDROID__
+        dclear_run_tex(a->src);  // (as alias_copy: a deferred clear runs on the image it was for, before they swap)
+        dclear_run_tex(a->dst);
+#endif
         VkImage im = s->image; s->image = d->image; d->image = im;
         VmaAllocation m = s->mem; s->mem = d->mem; d->mem = m;
         vk_views_forget(s);
